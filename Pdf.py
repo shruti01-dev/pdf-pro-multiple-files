@@ -819,8 +819,25 @@ def unlock_pdf():
     return f"Unlocked PDF created:\n{out}", output_folder
 
 
+COMPRESS_TARGET_BYTES = 2 * 1024 * 1024
+COMPRESS_PASSES = (
+    (150, 50, 200),
+    (120, 40, 150),
+    (100, 35, 120),
+    (85, 30, 100),
+    (72, 25, 85),
+    (60, 20, 72),
+)
+
+
 def _fmt_kb(n: int) -> str:
     return f"{(n / 1024.0):.1f} KB"
+
+
+def _fmt_size(n: int) -> str:
+    if n >= 1024 * 1024:
+        return f"{(n / (1024.0 * 1024.0)):.2f} MB"
+    return _fmt_kb(n)
 
 
 def _strip_pdf_metadata(doc) -> None:
@@ -981,8 +998,55 @@ def _rebuild_pdf_as_jpeg_pages(src_path: str, pymupdf, dpi: int = 150, jpeg_qual
     return out_path
 
 
+def _compress_pdf_pass(src_path: str, pymupdf, dpi: int, quality: int, dpi_threshold: int):
+    """One image-rewrite pass. Returns (output_path, notes)."""
+    notes = []
+    out_path = _temp_pdf_path("ssa_cmpout_")
+    doc = pymupdf.open(src_path)
+    try:
+        rewritten = 0
+        try:
+            rewritten = doc.rewrite_images(
+                dpi_threshold=dpi_threshold,
+                dpi_target=dpi,
+                quality=quality,
+                lossy=True,
+                lossless=True,
+                bitonal=True,
+                color=True,
+                gray=True,
+            )
+            if rewritten:
+                notes.append(f"images recompressed to {dpi} DPI / JPEG {quality}")
+        except Exception:
+            rewritten = 0
+        manual = _recompress_page_images(doc, pymupdf, max_dpi=dpi, jpeg_quality=quality)
+        if manual and not rewritten:
+            notes.append(f"images downsampled to {dpi} DPI and JPEG-compressed")
+        elif manual:
+            notes.append(f"{manual} extra image(s) recompressed")
+
+        try:
+            doc.subset_fonts()
+            notes.append("fonts subset")
+        except Exception:
+            try:
+                doc.subset_fonts(fallback=True)
+                notes.append("fonts subset")
+            except Exception:
+                pass
+
+        _strip_pdf_metadata(doc)
+        notes.append("metadata stripped")
+        notes.append("duplicate/unused objects removed")
+        _save_optimized_pdf(doc, out_path)
+    finally:
+        doc.close()
+    return out_path, notes
+
+
 def compress_pdf():
-    """Compress images, drop unused objects, subset fonts, strip metadata."""
+    """Compress toward a default 2 MB target. No extra size prompt."""
     try:
         import pymupdf
     except Exception:
@@ -1013,80 +1077,63 @@ def compress_pdf():
         finally:
             doc.close()
 
-        doc = pymupdf.open(work)
-        try:
-            rewritten = 0
-            try:
-                rewritten = doc.rewrite_images(
-                    dpi_threshold=200,
-                    dpi_target=150,
-                    quality=50,
-                    lossy=True,
-                    lossless=True,
-                    bitonal=True,
-                    color=True,
-                    gray=True,
-                )
-                if rewritten:
-                    notes.append("images recompressed to 150 DPI / JPEG 50")
-            except Exception:
-                rewritten = 0
-            manual = _recompress_page_images(doc, pymupdf, max_dpi=150, jpeg_quality=50)
-            if manual and not rewritten:
-                notes.append("images downsampled to 150 DPI and JPEG-compressed")
-            elif manual:
-                notes.append(f"{manual} extra image(s) recompressed")
+        best = None
+        best_size = original_size
+        target = COMPRESS_TARGET_BYTES
+        need_target = original_size > target
 
-            try:
-                doc.subset_fonts()
-                notes.append("fonts subset")
-            except Exception:
-                try:
-                    doc.subset_fonts(fallback=True)
-                    notes.append("fonts subset")
-                except Exception:
-                    pass
-
-            _strip_pdf_metadata(doc)
-            notes.append("metadata stripped")
-            notes.append("duplicate/unused objects removed")
-
-            compact = _temp_pdf_path("ssa_cmpout_")
+        for dpi, quality, dpi_threshold in COMPRESS_PASSES:
+            compact, pass_notes = _compress_pdf_pass(
+                work, pymupdf, dpi=dpi, quality=quality, dpi_threshold=dpi_threshold
+            )
             temps.append(compact)
-            _save_optimized_pdf(doc, compact)
-        finally:
-            doc.close()
+            compact_size = os.path.getsize(compact)
+            if best is None or compact_size < best_size:
+                best = compact
+                best_size = compact_size
+                notes = list(pass_notes)
+            if best_size <= target or not need_target:
+                break
 
-        best = compact
-        best_size = os.path.getsize(compact)
-
-        # Scanned PDFs: rebuild pages as 150 DPI JPEGs if that is smaller
         try:
             chars = _pdf_extractable_char_count(work)
         except Exception:
             chars = 50
-        if chars < 80 and best_size >= original_size * 0.98:
-            try:
-                raster = _rebuild_pdf_as_jpeg_pages(work, pymupdf, dpi=150, jpeg_quality=45)
-                temps.append(raster)
-                raster_size = os.path.getsize(raster)
-                if raster_size < best_size:
-                    best = raster
-                    best_size = raster_size
-                    notes.append("pages rebuilt as 150 DPI JPEG")
-            except Exception:
-                pass
+        scanned = chars < 80
+
+        # Rebuild pages as JPEGs if still over 2 MB, or if a scan barely shrank.
+        if best_size > target or (scanned and best_size >= original_size * 0.98):
+            for dpi, quality, _dpi_threshold in COMPRESS_PASSES:
+                try:
+                    raster = _rebuild_pdf_as_jpeg_pages(
+                        work, pymupdf, dpi=dpi, jpeg_quality=max(20, quality - 5)
+                    )
+                    temps.append(raster)
+                    raster_size = os.path.getsize(raster)
+                    if raster_size < best_size:
+                        best = raster
+                        best_size = raster_size
+                        notes.append(f"pages rebuilt as {dpi} DPI JPEG")
+                    if best_size <= target:
+                        break
+                except Exception:
+                    continue
 
         import shutil
 
-        if best_size >= original_size:
+        if best is None or best_size >= original_size:
             shutil.copy2(pdf_path, out)
+            kept_note = (
+                "Already at or under 2 MB."
+                if original_size <= target
+                else "Could not shrink this PDF (already compact)."
+            )
             msg = (
-                f"Could not shrink this PDF (already compact).\n"
+                f"{kept_note}\n"
                 f"{out}\n\n"
-                f"Original:    {_fmt_kb(original_size)}\n"
-                f"Compressed:  {_fmt_kb(best_size)} (not used)\n"
-                f"Kept original size: {_fmt_kb(original_size)}"
+                f"Original:    {_fmt_size(original_size)}\n"
+                f"Compressed:  {_fmt_size(best_size)} (not used)\n"
+                f"Kept original size: {_fmt_size(original_size)}"
             )
             return msg, output_folder
 
@@ -1094,11 +1141,18 @@ def compress_pdf():
         saved = original_size - best_size
         pct = (saved * 100.0 / original_size) if original_size else 0
         applied = ", ".join(notes) if notes else "standard optimization"
+        if best_size <= target:
+            target_line = f"Target:      {_fmt_size(target)} (reached)\n"
+        else:
+            target_line = (
+                f"Target:      {_fmt_size(target)} (not reached; saved the smallest readable file)\n"
+            )
         msg = (
             f"Compressed PDF created:\n{out}\n\n"
-            f"Original:    {_fmt_kb(original_size)}\n"
-            f"Compressed:  {_fmt_kb(best_size)}\n"
-            f"Saved:       {_fmt_kb(saved)} ({pct:.0f}%)\n\n"
+            f"Original:    {_fmt_size(original_size)}\n"
+            f"Compressed:  {_fmt_size(best_size)}\n"
+            f"{target_line}"
+            f"Saved:       {_fmt_size(saved)} ({pct:.0f}%)\n\n"
             f"Applied: {applied}."
         )
         return msg, output_folder
@@ -8488,7 +8542,7 @@ class PDFStudioApp(tk.Tk):
                 ("Remove Pages", "Delete selected pages from a PDF.", remove_pages),
             ]),
             ("Optimize & Edit", [
-                ("Compress PDF", "Optimize PDF size where possible.", compress_pdf),
+                ("Compress PDF", "Compress PDF to 2 MB or smaller where possible.", compress_pdf),
                 ("Rotate PDF", "Rotate all or selected pages.", rotate_pdf),
                 ("Add Watermark", "Add text watermark to every page.", add_text_watermark),
                 ("Add Page Numbers", "Add Page X of Y at bottom-right.", add_page_numbers),
